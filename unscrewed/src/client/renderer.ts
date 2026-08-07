@@ -53,6 +53,8 @@ interface ExitingScrew {
   tx: number;
   ty: number;
   t: number;
+  /** Fired when the screw actually seats — in animation time, not wall time. */
+  onLand?: () => void;
 }
 
 interface FallingPlate {
@@ -341,7 +343,12 @@ export class Renderer {
    * stage it, because splitting the beats across the caller and the renderer is
    * how the phases drift apart.
    */
-  playScrewExit(screwId: number, target: { x: number; y: number }, golden: boolean): void {
+  playScrewExit(
+    screwId: number,
+    target: { x: number; y: number },
+    golden: boolean,
+    onLand?: () => void,
+  ): void {
     const s = this.screwById.get(screwId);
     if (!s) return;
     const from = this.screwPoint(screwId);
@@ -357,6 +364,7 @@ export class Renderer {
       tx: target.x - rect.left,
       ty: target.y - rect.top,
       t: 0,
+      onLand,
     });
   }
 
@@ -972,6 +980,11 @@ export class Renderer {
       e.t += dt;
       if (e.t >= B + S + F) {
         this.exiting.splice(i, 1);
+        // Fired here rather than on a timer, because `dt` is scaled by slow-mo:
+        // during the final-screw ritual the arc takes ~1.3s of wall time to
+        // play out 0.72s of animation, and anything scheduled on wall time
+        // lands while the screw is still in the air.
+        e.onLand?.();
         continue;
       }
 
