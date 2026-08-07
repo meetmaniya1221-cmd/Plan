@@ -323,6 +323,7 @@ function startBoard(levelIdx: number, resumeFrom?: PlayerSave['boardState']): vo
   boardBoostersUsed = [];
   savesUsedThisBoard = 0;
   armedBooster = null;
+  peakPending = false;
   boosterRailKey = '';
   guidanceUntil = 0;
   inputLocked = false;
@@ -487,7 +488,9 @@ function playEvents(events: readonly SimEvent[]): void {
             ? slotPoint(`[data-slot="${e.barQueueIdx}:${slotIndexOf(e.barQueueIdx, e.screwId)}"]`)
             : slotPoint(`[data-tray="${sim.getTray().indexOf(e.screwId)}"]`);
         const golden = screwById.get(e.screwId)?.type === 'golden';
-        renderer.playScrewExit(e.screwId, target, golden);
+        renderer.playScrewExit(e.screwId, target, golden, () => {
+          if (peakPending) firePeak();
+        });
         markLanding(e);
         // The seat lands when the screw does, not on a hand-tuned constant.
         at(() => {
@@ -591,16 +594,15 @@ function playEvents(events: readonly SimEvent[]): void {
 
       case 'won':
         inputLocked = true;
-        // §12: the final screw gets a 0.9s slow-motion quarter-turn.
+        // §12: the final screw gets a 0.9s slow-motion quarter-turn. The
+        // celebration is triggered by the screw landing (see `peakOnLand`),
+        // not by a timer — under slow-mo the two are ~325ms apart, and this is
+        // the one moment in the game where that is unmissable.
         renderer.playSlowMo();
-        at(() => {
-          audio.boardClear();
-          haptics.boardClear();
-          renderer.punch(2);
-          const r = canvas.getBoundingClientRect();
-          renderer.playBurst({ x: r.width / 2, y: r.height / 2 }, '#D9A441', 26);
-        }, UNSCREW_TOTAL_MS + 260);
-        at(() => onWin(), UNSCREW_TOTAL_MS + 1400);
+        peakPending = true;
+        // Backstop: if the landing callback somehow never arrives, the board
+        // must still resolve. firePeak() is idempotent and schedules the card.
+        at(() => firePeak(), UNSCREW_TOTAL_MS + 1600);
         break;
 
       case 'lost':
@@ -618,6 +620,27 @@ function playEvents(events: readonly SimEvent[]): void {
     audio.setIntensity(sim.isTrayWarning() ? 'pressure' : sim.getTray().length > 1 ? 'working' : 'calm');
   }
   schedule(renderHud, UNSCREW_TOTAL_MS + 40 + delay);
+}
+
+/**
+ * The final-screw celebration. Guarded so it runs exactly once per board
+ * whichever path gets there first — the screw landing, or the backstop timer.
+ */
+let peakPending = false;
+
+function firePeak(): void {
+  if (!peakPending) return;
+  peakPending = false;
+  audio.boardClear();
+  haptics.boardClear();
+  renderer.punch(2);
+  const r = canvas.getBoundingClientRect();
+  renderer.playBurst({ x: r.width / 2, y: r.height / 2 }, '#D9A441', 26);
+  // The result card follows the celebration, not the clock. Hanging it off a
+  // fixed offset from the tap would make the win screen arrive late in slow-mo
+  // and early without it — and §14 wants one tap from win to next board, so
+  // the gap between peak and card stays short either way.
+  schedule(onWin, 780);
 }
 
 function slotIndexOf(queueIdx: number, screwId: number): number {
