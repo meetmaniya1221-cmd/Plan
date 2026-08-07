@@ -13,30 +13,55 @@
  */
 
 import { BoardSim } from '../sim/boardSim.js';
-import { HEAD_SHAPE, type HeadShape, type PlateDef, type ScrewColor } from '../sim/types.js';
+import { HEAD_SHAPE, type HeadShape, type PlateDef, type ScrewColor, type ScrewDef } from '../sim/types.js';
 import { MATERIAL_FILL, PALETTE, SCREW_HEX, shade } from '../content/palette.js';
+import { clamp01, outCubic, outQuint, pulse, springDecay } from './ease.js';
+
+/**
+ * The unscrew, in three beats (§12 "Animation Principles").
+ *
+ *   bite  the head counter-turns an eighth and sinks — resistance before release
+ *   spin  3.5 turns easing out as it unthreads and rises toward the camera
+ *   fly   it lets go and arcs to its slot
+ *
+ * Exported because the audio has to land on the same beats: the five ratchet
+ * ticks belong to `spin`, and the seat snick belongs to the end of `fly`.
+ */
+export const UNSCREW = { biteS: 0.07, spinS: 0.33, flyS: 0.32 } as const;
+export const UNSCREW_LEAVES_BOARD_MS = (UNSCREW.biteS + UNSCREW.spinS) * 1000;
+export const UNSCREW_TOTAL_MS = (UNSCREW.biteS + UNSCREW.spinS + UNSCREW.flyS) * 1000;
+
+/** §12: "plates fall with authored-then-physics blend (first 0.2s authored)". */
+const PLATE_AUTHORED_S = 0.2;
 
 const Y_SQUASH = 0.8;
 const LAYER_LIFT = 0.28;
 const PLATE_THICKNESS = 0.14;
 const PLATE_INSET = 0.06;
 
-interface FlyingScrew {
+/** A screw mid-exit: on the board for `bite` + `spin`, in the air for `fly`. */
+interface ExitingScrew {
+  id: number;
   color: ScrewColor;
   shape: HeadShape;
   golden: boolean;
-  x: number;
-  y: number;
+  rusted: boolean;
+  /** Board-space origin, captured before the plate underneath is allowed to go. */
+  ox: number;
+  oy: number;
+  /** Canvas-space slot to land in. */
   tx: number;
   ty: number;
   t: number;
-  dur: number;
-  spin: number;
 }
 
 interface FallingPlate {
   plate: PlateDef;
   t: number;
+  /** Authored phase: the direction the plate is pushed clear of the stack. */
+  outX: number;
+  outY: number;
+  /** Ballistic phase, handed the authored phase's exit velocity. */
   vx: number;
   vy: number;
   rot: number;
@@ -67,6 +92,23 @@ export interface RenderTarget {
   point: { x: number; y: number };
 }
 
+/** Everything about a plate that never changes, computed once per board. */
+interface PlateCache {
+  readonly footprint: Set<string>;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly cx: number;
+  readonly cy: number;
+}
+
+/** Plates and screws bucketed by layer, so the draw loop is not a filter. */
+interface LayerBucket {
+  readonly plates: PlateDef[];
+  readonly screws: number[];
+}
+
 export class Renderer {
   private ctx: CanvasRenderingContext2D;
   private w = 0;
@@ -77,19 +119,41 @@ export class Renderer {
   private originX = 0;
   private originY = 0;
 
-  private flying: FlyingScrew[] = [];
+  private exiting: ExitingScrew[] = [];
   private falling: FallingPlate[] = [];
+  /**
+   * Plates the simulation has already removed but which the presentation is
+   * still holding on screen until their fall animation starts. Without this
+   * the plate blinks out of existence the instant its last screw is freed and
+   * a copy starts falling ~400ms later — a visible pop on every plate drop.
+   */
+  private held = new Map<number, number>();
   private bursts: Burst[] = [];
   private motes: Mote[] = [];
+
+  // Per-board caches. drawPlate used to rebuild a Set of cell keys and two
+  // coordinate arrays on every plate on every frame — several hundred throwaway
+  // allocations per frame, feeding the garbage collector for no reason.
+  private plateCache = new Map<number, PlateCache>();
+  private screwById = new Map<number, ScrewDef>();
+  private plateById = new Map<number, PlateDef>();
+  private layers: LayerBucket[] = [];
 
   private wiggle = new Map<number, number>();
   private flash = new Map<number, number>();
   private pulse: number | null = null;
+  /** Save-me's 15s of highlighted legal moves — a different channel from the hint. */
+  private guidance = new Set<number>();
   private glint = 0;
 
   /** Slow-mo, driven by the final-screw ritual (§12). */
   private timeScale = 1;
   private timeScaleUntil = 0;
+
+  /** §12 juice policy: screen shake ≤2px, and only on bar-pack and final screw. */
+  private shakeAmp = 0;
+  private shakeT = 0;
+  private shakeDur = 0;
 
   private reducedMotion = false;
   private patternBoost = false;
@@ -101,19 +165,71 @@ export class Renderer {
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('2D canvas unavailable');
     this.ctx = ctx;
+    this.buildCaches();
     this.resize();
   }
 
   setSim(sim: BoardSim): void {
     this.sim = sim;
-    this.flying = [];
+    this.exiting = [];
     this.falling = [];
+    this.held.clear();
     this.bursts = [];
+    this.shakeAmp = 0;
     this.wiggle.clear();
     this.flash.clear();
     this.pulse = null;
+    this.guidance.clear();
     this.timeScale = 1;
+    this.buildCaches();
     this.layout();
+  }
+
+  /**
+   * Everything derivable from the BoardDef, derived once.
+   *
+   * The draw loop previously rebuilt a Set of cell keys and two coordinate
+   * arrays per plate per frame, and located every screw's plate with a linear
+   * scan. None of that changes while a board is being played, so none of it
+   * belongs in a function that runs sixty times a second.
+   */
+  private buildCaches(): void {
+    const def = this.sim.def;
+    this.plateCache.clear();
+    this.screwById = new Map(def.screws.map((s) => [s.id, s]));
+    this.plateById = new Map(def.plates.map((p) => [p.id, p]));
+
+    for (const p of def.plates) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      const footprint = new Set<string>();
+      for (const [x, y] of p.cells) {
+        footprint.add(`${x},${y}`);
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+      this.plateCache.set(p.id, {
+        footprint,
+        minX,
+        maxX,
+        minY,
+        maxY,
+        cx: (minX + maxX + 1) / 2,
+        cy: (minY + maxY + 1) / 2,
+      });
+    }
+
+    const maxLayer = Math.max(0, ...def.plates.map((p) => p.layer));
+    this.layers = Array.from({ length: maxLayer + 1 }, () => ({ plates: [] as PlateDef[], screws: [] as number[] }));
+    for (const p of def.plates) this.layers[p.layer]!.plates.push(p);
+    for (const s of def.screws) {
+      const plate = this.plateById.get(s.plateId);
+      if (plate) this.layers[plate.layer]!.screws.push(s.id);
+    }
   }
 
   setAccessibility(opts: { reducedMotion: boolean; patternBoost: boolean }): void {
@@ -125,19 +241,37 @@ export class Renderer {
 
   resize(): void {
     const rect = this.canvas.getBoundingClientRect();
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    this.w = Math.max(1, rect.width);
-    this.h = Math.max(1, rect.height);
-    this.canvas.width = Math.round(this.w * this.dpr);
-    this.canvas.height = Math.round(this.h * this.dpr);
-    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const w = Math.max(1, rect.width);
+    const h = Math.max(1, rect.height);
+    // Mobile browsers fire resize continuously while their chrome slides in and
+    // out. Re-scattering the dust on every one of those made the whole light
+    // shaft twitch; bailing on a no-op resize also skips a needless reflow.
+    if (w === this.w && h === this.h && dpr === this.dpr) return;
+
+    const hadMotes = this.motes.length > 0;
+    this.dpr = dpr;
+    this.w = w;
+    this.h = h;
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.layout();
-    this.seedMotes();
+    if (hadMotes) this.rescaleMotes();
+    else this.seedMotes();
+  }
+
+  /** Keep the existing dust, just re-fit it to the new canvas. */
+  private rescaleMotes(): void {
+    for (const m of this.motes) {
+      m.x = Math.min(m.x, this.w);
+      m.y = Math.min(m.y, this.h);
+    }
   }
 
   private layout(): void {
     const def = this.sim.def;
-    const maxLayer = Math.max(0, ...def.plates.map((p) => p.layer));
+    const maxLayer = Math.max(0, this.layers.length - 1);
     const boardW = def.gridW;
     const boardH = def.gridH * Y_SQUASH + maxLayer * LAYER_LIFT + PLATE_THICKNESS;
 
@@ -157,9 +291,9 @@ export class Renderer {
 
   /** Canvas-space centre of a screw head. */
   screwPoint(screwId: number): { x: number; y: number } {
-    const s = this.sim.def.screws.find((v) => v.id === screwId);
+    const s = this.screwById.get(screwId);
     if (!s) return { x: this.w / 2, y: this.h / 2 };
-    const plate = this.sim.def.plates.find((p) => p.id === s.plateId)!;
+    const plate = this.plateById.get(s.plateId)!;
     return {
       x: this.sx(s.cell[0] + 0.5),
       y: this.sy(s.cell[1] + 0.5, plate.layer) - PLATE_THICKNESS * this.cell * 0.5,
@@ -180,7 +314,7 @@ export class Renderer {
 
     for (const s of this.sim.def.screws) {
       if (this.sim.getScrewState(s.id)!.freed) continue;
-      const plate = this.sim.def.plates.find((p) => p.id === s.plateId)!;
+      const plate = this.plateById.get(s.plateId)!;
       const pt = this.screwPoint(s.id);
       const d = Math.hypot(pt.x - px, pt.y - py);
       if (d > r) continue;
@@ -202,38 +336,76 @@ export class Renderer {
     if (blockingPlateId !== undefined) this.flash.set(blockingPlateId, 0);
   }
 
-  /** The screw spins out of the board and flies to its bar slot or tray hole. */
-  playFreed(screwId: number, target: { x: number; y: number }, golden: boolean): void {
-    const s = this.sim.def.screws.find((v) => v.id === screwId);
+  /**
+   * The core verb. Runs the whole bite → spin → fly arc; the caller does not
+   * stage it, because splitting the beats across the caller and the renderer is
+   * how the phases drift apart.
+   */
+  playScrewExit(screwId: number, target: { x: number; y: number }, golden: boolean): void {
+    const s = this.screwById.get(screwId);
     if (!s) return;
     const from = this.screwPoint(screwId);
     const rect = this.canvas.getBoundingClientRect();
-    this.flying.push({
+    this.exiting.push({
+      id: screwId,
       color: s.color,
       shape: HEAD_SHAPE[s.color],
       golden,
-      x: from.x,
-      y: from.y,
+      rusted: s.type === 'rusted',
+      ox: from.x,
+      oy: from.y,
       tx: target.x - rect.left,
       ty: target.y - rect.top,
       t: 0,
-      // §12: "3.5 turns in 0.45s".
-      dur: this.reducedMotion ? 0.12 : 0.45,
-      spin: 0,
     });
   }
 
+  /**
+   * Keep drawing a plate the simulation has already removed, until its fall
+   * begins. The sim is authoritative about *whether* the plate is gone; the
+   * renderer is authoritative about *when the player sees it go*.
+   */
+  holdPlate(plateId: number): void {
+    if (!this.held.has(plateId)) this.held.set(plateId, 0);
+  }
+
+  /** §12: shake is a seasoning — ≤2px, bar-pack and final screw only. */
+  punch(pixels: number, seconds = 0.22): void {
+    if (this.reducedMotion) return;
+    this.shakeAmp = Math.min(2, pixels);
+    this.shakeDur = seconds;
+    this.shakeT = 0;
+  }
+
   playPlateFall(plateId: number): void {
-    const plate = this.sim.def.plates.find((p) => p.id === plateId);
+    this.held.delete(plateId);
+    const plate = this.plateById.get(plateId);
     if (!plate) return;
     if (this.reducedMotion) return; // §14: instant removal with a fade instead
+
+    // Authored phase direction: push the plate *outward* from the middle of the
+    // board. Falling straight down would drop it through whatever is still
+    // standing underneath — the clipping the blend exists to prevent.
+    const pc = this.plateCache.get(plateId)!;
+    const cx = pc.cx;
+    const cy = pc.cy;
+    let dx = cx - this.sim.def.gridW / 2;
+    let dy = cy - this.sim.def.gridH / 2;
+    const len = Math.hypot(dx, dy) || 1;
+    // A plate sitting dead centre still has to go somewhere; bias it sideways.
+    dx = len < 0.4 ? (cx < this.sim.def.gridW / 2 ? -1 : 1) : dx / len;
+    dy = len < 0.4 ? 0.2 : dy / len;
+
     this.falling.push({
       plate,
       t: 0,
-      vx: (Math.random() - 0.5) * this.cell * 1.2,
-      vy: -this.cell * 0.5,
+      outX: dx * this.cell * 1.5,
+      outY: dy * this.cell * 0.55 - this.cell * 0.34,
+      vx: dx * this.cell * 4.6,
+      vy: -this.cell * 1.3,
       rot: 0,
-      vrot: (Math.random() - 0.5) * 4,
+      // Heavier plates tumble less. Cheap, and it sells the weight difference.
+      vrot: (dx > 0 ? 1 : -1) * (1.4 + Math.random() * 1.1) * (plate.material === 'wood' ? 1.25 : 0.85),
     });
   }
 
@@ -267,6 +439,16 @@ export class Renderer {
     this.pulse = screwId;
   }
 
+  /**
+   * §8 save-me: 15 seconds of highlighted legal moves. Deliberately separate
+   * from `setPulse` — the tutorial hint and the rescue hint are different
+   * things, and folding them into one field meant whichever ran last silently
+   * erased the other.
+   */
+  setGuidance(screwIds: readonly number[]): void {
+    this.guidance = new Set(screwIds);
+  }
+
   // -------------------------------------------------------------- render ---
 
   private seedMotes(): void {
@@ -284,12 +466,28 @@ export class Renderer {
     if (this.timeScale !== 1 && now > this.timeScaleUntil) this.timeScale = 1;
     const dt = Math.min(0.05, (dtMs / 1000) * this.timeScale);
 
+    if (this.shakeAmp > 0) {
+      this.shakeT += dt;
+      if (this.shakeT >= this.shakeDur) this.shakeAmp = 0;
+    }
+    for (const [id, t] of this.held) this.held.set(id, t + dt);
+
     const { ctx } = this;
     ctx.clearRect(0, 0, this.w, this.h);
     this.drawLightShaft(dt);
+
+    // The shake moves the bench, not the room: the light shaft and dust stay
+    // put, which reads as an impact rather than as a camera fault.
+    ctx.save();
+    if (this.shakeAmp > 0) {
+      const k = this.shakeAmp * springDecay(this.shakeT / this.shakeDur);
+      ctx.translate(k, k * 0.6);
+    }
     this.drawStack();
     this.drawFalling(dt);
-    this.drawFlying(dt);
+    this.drawExiting(dt);
+    ctx.restore();
+
     this.drawBursts(dt);
     this.tickFeedback(dt);
     this.glint += dt;
@@ -330,21 +528,33 @@ export class Renderer {
 
   /** Bottom-up, plate then its own screws, so higher plates occlude lower heads. */
   private drawStack(): void {
-    const def = this.sim.def;
-    const maxLayer = Math.max(0, ...def.plates.map((p) => p.layer));
+    const { ctx } = this;
 
-    for (let layer = 0; layer <= maxLayer; layer++) {
-      for (const p of def.plates) {
-        if (p.layer !== layer) continue;
-        if (this.sim.getPlateState(p.id)!.fallen) continue;
+    for (const bucket of this.layers) {
+      for (const p of bucket.plates) {
+        const heldFor = this.held.get(p.id);
+        // A plate the sim has removed stays on screen until its fall starts.
+        if (this.sim.getPlateState(p.id)!.fallen && heldFor === undefined) continue;
+
+        if (heldFor === undefined) {
+          this.drawPlate(p);
+          continue;
+        }
+        // Anticipation (§12). Its last screw is out, so it is no longer held —
+        // it sags and tips a little before it lets go. Without this the plate
+        // hangs perfectly still with nothing pinning it, and reads as floating.
+        const k = clamp01(heldFor / (UNSCREW.spinS * 0.9)) ** 2;
+        ctx.save();
+        ctx.translate(0, k * this.cell * 0.055);
+        ctx.rotate((p.id % 2 === 0 ? 1 : -1) * k * 0.022);
         this.drawPlate(p);
+        ctx.restore();
       }
-      for (const s of def.screws) {
-        const plate = def.plates.find((v) => v.id === s.plateId)!;
-        if (plate.layer !== layer) continue;
-        if (this.sim.getScrewState(s.id)!.freed) continue;
-        if (this.sim.getPlateState(plate.id)!.fallen) continue;
-        this.drawScrew(s.id);
+      for (const id of bucket.screws) {
+        if (this.sim.getScrewState(id)!.freed) continue;
+        const plateId = this.screwById.get(id)!.plateId;
+        if (this.sim.getPlateState(plateId)!.fallen && !this.held.has(plateId)) continue;
+        this.drawScrew(id);
       }
     }
   }
@@ -375,13 +585,9 @@ export class Renderer {
     ];
   }
 
-  private static footprint(p: PlateDef): Set<string> {
-    return new Set(p.cells.map(([x, y]) => `${x},${y}`));
-  }
-
   private fillPlateCells(p: PlateDef, dy: number, fill: string, inset = PLATE_INSET, own?: ReadonlySet<string>): void {
     const { ctx } = this;
-    const set = own ?? Renderer.footprint(p);
+    const set = own ?? this.plateCache.get(p.id)!.footprint;
     ctx.fillStyle = fill;
     ctx.beginPath();
     for (const [x, y] of p.cells) {
@@ -395,7 +601,7 @@ export class Renderer {
     const { ctx } = this;
     const mat = MATERIAL_FILL[p.material];
     const state = this.sim.getPlateState(p.id)!;
-    const own = Renderer.footprint(p);
+    const own = this.plateCache.get(p.id)!.footprint;
     ctx.save();
     ctx.globalAlpha = alpha;
 
@@ -459,13 +665,12 @@ export class Renderer {
     }
 
     // Rivets at the corners of the footprint (§12 riveted corners).
-    const xs = p.cells.map((c) => c[0]);
-    const ys = p.cells.map((c) => c[1]);
+    const c = this.plateCache.get(p.id)!;
     const corners: [number, number][] = [
-      [Math.min(...xs), Math.min(...ys)],
-      [Math.max(...xs), Math.min(...ys)],
-      [Math.min(...xs), Math.max(...ys)],
-      [Math.max(...xs), Math.max(...ys)],
+      [c.minX, c.minY],
+      [c.maxX, c.minY],
+      [c.minX, c.maxY],
+      [c.maxX, c.maxY],
     ];
     ctx.fillStyle = 'rgba(0,0,0,0.24)';
     for (const [cx, cy] of corners) {
@@ -509,7 +714,7 @@ export class Renderer {
 
   private drawScrew(screwId: number): void {
     const { ctx } = this;
-    const s = this.sim.def.screws.find((v) => v.id === screwId)!;
+    const s = this.screwById.get(screwId)!;
     const st = this.sim.getScrewState(screwId)!;
     const pt = this.screwPoint(screwId);
     const r = this.cell * 0.3;
@@ -529,50 +734,15 @@ export class Renderer {
 
     // Mystery screws hide their colour until they pop free (§6).
     const revealed = st.revealed;
-    const base = revealed ? SCREW_HEX[s.color] : '#6E6A63';
-
-    const g = ctx.createRadialGradient(-r * 0.35, -r * 0.4, r * 0.1, 0, 0, r);
-    g.addColorStop(0, shade(base, 0.3));
-    g.addColorStop(0.65, base);
-    g.addColorStop(1, shade(base, -0.3));
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(0, 0, r, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Soft specular rim so colour reads instantly at thumb size.
-    ctx.strokeStyle = 'rgba(255,255,255,0.5)';
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 0.92, Math.PI * 1.05, Math.PI * 1.75);
-    ctx.stroke();
-
-    if (s.type === 'rusted') {
-      ctx.fillStyle = st.loosened > 0 ? 'rgba(217,164,65,0.4)' : 'rgba(166,90,46,0.72)';
-      ctx.beginPath();
-      ctx.arc(0, 0, r * 0.98, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    if (s.type === 'golden') {
-      ctx.strokeStyle = PALETTE.brass;
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      ctx.arc(0, 0, r * 1.16, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-
-    // The engraved head shape — the second, colour-independent channel (§14).
-    ctx.strokeStyle = 'rgba(0,0,0,0.62)';
-    ctx.lineWidth = Math.max(1.6, r * 0.19);
-    ctx.lineCap = 'round';
-    if (revealed) this.drawHead(HEAD_SHAPE[s.color], r * 0.55);
-    else {
-      ctx.fillStyle = 'rgba(255,255,255,0.72)';
-      ctx.font = `700 ${r * 1.1}px ui-rounded, system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('?', 0, 1);
-    }
+    this.paintScrewHead({
+      r,
+      color: s.color,
+      shape: HEAD_SHAPE[s.color as ScrewColor],
+      revealed,
+      golden: s.type === 'golden',
+      rusted: s.type === 'rusted',
+      loosened: st.loosened > 0,
+    });
 
     if (this.patternBoost && revealed) {
       ctx.globalAlpha = 0.35;
@@ -603,9 +773,12 @@ export class Renderer {
       ctx.fill();
     }
 
-    if (this.pulse === screwId && !this.reducedMotion) {
+    if ((this.pulse === screwId || this.guidance.has(screwId)) && !this.reducedMotion) {
       const p = (Math.sin(this.glint * 5) + 1) / 2;
-      ctx.strokeStyle = `rgba(242,232,213,${0.35 + p * 0.5})`;
+      const guiding = this.guidance.has(screwId);
+      ctx.strokeStyle = guiding
+        ? `rgba(217,164,65,${0.4 + p * 0.5})`
+        : `rgba(242,232,213,${0.35 + p * 0.5})`;
       ctx.lineWidth = 2.4;
       ctx.beginPath();
       ctx.arc(0, 0, r * (1.3 + p * 0.35), 0, Math.PI * 2);
@@ -613,6 +786,66 @@ export class Renderer {
     }
 
     ctx.restore();
+  }
+
+  /**
+   * The screw head itself, at the current transform. Shared by the board and
+   * by a screw in flight so the two can never drift out of visual step.
+   */
+  private paintScrewHead(opts: {
+    r: number;
+    color: ScrewColor;
+    shape: HeadShape;
+    revealed: boolean;
+    golden: boolean;
+    rusted: boolean;
+    loosened: boolean;
+  }): void {
+    const { ctx } = this;
+    const { r } = opts;
+    const base = opts.revealed ? SCREW_HEX[opts.color] : '#6E6A63';
+
+    const g = ctx.createRadialGradient(-r * 0.35, -r * 0.4, r * 0.1, 0, 0, r);
+    g.addColorStop(0, shade(base, 0.3));
+    g.addColorStop(0.65, base);
+    g.addColorStop(1, shade(base, -0.3));
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Soft specular rim so colour reads instantly at thumb size.
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.92, Math.PI * 1.05, Math.PI * 1.75);
+    ctx.stroke();
+
+    if (opts.rusted) {
+      ctx.fillStyle = opts.loosened ? 'rgba(217,164,65,0.4)' : 'rgba(166,90,46,0.72)';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.98, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (opts.golden) {
+      ctx.strokeStyle = PALETTE.brass;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 1.16, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = 'rgba(0,0,0,0.62)';
+    ctx.lineWidth = Math.max(1.6, r * 0.19);
+    ctx.lineCap = 'round';
+    if (opts.revealed) this.drawHead(opts.shape, r * 0.55);
+    else {
+      ctx.fillStyle = 'rgba(255,255,255,0.72)';
+      ctx.font = `700 ${r * 1.1}px ui-rounded, system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('?', 0, 1);
+    }
   }
 
   private drawHead(shape: HeadShape, s: number): void {
@@ -669,28 +902,51 @@ export class Renderer {
 
   // ---------------------------------------------------------- animations ---
 
+  /**
+   * §12: "plates fall with authored-then-physics blend (first 0.2s authored so
+   * they never clip the stack, then rigidbody)".
+   *
+   * The authored beat pushes the plate clear of the silhouette on a controlled
+   * curve. Only once it is outside does gravity take over — which is what stops
+   * a plate dropping straight through whatever is still standing beneath it.
+   */
   private drawFalling(dt: number): void {
     const { ctx } = this;
     const g = this.cell * 26;
+
     for (let i = this.falling.length - 1; i >= 0; i--) {
       const f = this.falling[i]!;
       f.t += dt;
-      f.vy += g * dt;
-      f.rot += f.vrot * dt;
 
-      const alpha = Math.max(0, 1 - Math.max(0, f.t - 0.45) / 0.5);
-      if (f.t > 1.1 || alpha <= 0) {
+      // Held fully opaque until it is genuinely leaving frame, then taken out
+      // quickly. A slab fading slowly over the layer it just uncovered turns
+      // the reveal — the whole point of dropping it — into a ghost.
+      const alpha = 1 - clamp01((f.t - 0.62) / 0.22);
+      if (alpha <= 0) {
         this.falling.splice(i, 1);
         continue;
       }
 
-      const xs = f.plate.cells.map((c) => c[0]);
-      const ys = f.plate.cells.map((c) => c[1]);
-      const cx = this.sx((Math.min(...xs) + Math.max(...xs) + 1) / 2);
-      const cy = this.sy((Math.min(...ys) + Math.max(...ys) + 1) / 2, f.plate.layer);
+      let px: number;
+      let py: number;
+      if (f.t < PLATE_AUTHORED_S) {
+        const k = outCubic(f.t / PLATE_AUTHORED_S);
+        px = f.outX * k;
+        py = f.outY * k;
+        f.rot = f.vrot * f.t * 0.5;
+      } else {
+        const ft = f.t - PLATE_AUTHORED_S;
+        px = f.outX + f.vx * ft;
+        py = f.outY + f.vy * ft + 0.5 * g * ft * ft;
+        f.rot = f.vrot * (PLATE_AUTHORED_S * 0.5 + ft);
+      }
+
+      const pc = this.plateCache.get(f.plate.id)!;
+      const cx = this.sx(pc.cx);
+      const cy = this.sy(pc.cy, f.plate.layer);
 
       ctx.save();
-      ctx.translate(cx + f.vx * f.t, cy + f.vy * f.t + 0.5 * g * f.t * f.t);
+      ctx.translate(cx + px, cy + py);
       ctx.rotate(f.rot);
       ctx.translate(-cx, -cy);
       this.drawPlate(f.plate, alpha);
@@ -698,37 +954,95 @@ export class Renderer {
     }
   }
 
-  private drawFlying(dt: number): void {
+  /**
+   * The unscrew, drawn. Three beats, one object, no hand-offs:
+   *
+   *   bite  counter-turn an eighth of a turn and sink — the resistance
+   *   spin  3.5 turns easing out while it unthreads and rises toward the camera
+   *   fly   it lets go, tumbles, and arcs into its slot
+   *
+   * Drawn after the stack because a screw coming out is in front of everything.
+   */
+  private drawExiting(dt: number): void {
     const { ctx } = this;
-    for (let i = this.flying.length - 1; i >= 0; i--) {
-      const f = this.flying[i]!;
-      f.t += dt;
-      const k = Math.min(1, f.t / f.dur);
-      if (k >= 1) {
-        this.flying.splice(i, 1);
+    const { biteS: B, spinS: S, flyS: F } = UNSCREW;
+
+    for (let i = this.exiting.length - 1; i >= 0; i--) {
+      const e = this.exiting[i]!;
+      e.t += dt;
+      if (e.t >= B + S + F) {
+        this.exiting.splice(i, 1);
         continue;
       }
-      // Ease-out, with an arc so the screw lifts off the bench before it flies.
-      const e = 1 - Math.pow(1 - k, 2.2);
-      const x = f.x + (f.tx - f.x) * e;
-      const y = f.y + (f.ty - f.y) * e - Math.sin(k * Math.PI) * this.cell * 1.3;
-      // §12: 3.5 turns over the spin.
-      f.spin = k * Math.PI * 7;
 
-      const r = this.cell * 0.3 * (1 - k * 0.42);
+      let x = e.ox;
+      let y = e.oy;
+      let angle: number;
+      let scale: number;
+      let squash = 1;
+      // §14 reduced motion: the *timing* is kept so the audio still lands on
+      // the same beats, but the rotation, the arc and the scale pulse — the
+      // parts that actually trigger motion sensitivity — are dropped.
+      const motion = this.reducedMotion ? 0 : 1;
+
+      if (e.t < B) {
+        // Anticipation. It fights back before it gives.
+        const k = outCubic(e.t / B);
+        angle = -(Math.PI / 4) * k * motion;
+        scale = 1 - 0.07 * k * motion;
+        y += this.cell * 0.035 * k * motion;
+        squash = 1 + 0.05 * k * motion; // compresses into the plate
+      } else if (e.t < B + S) {
+        const u = (e.t - B) / S;
+        const k = outQuint(u);
+        // §12: 3.5 turns, easing out. Starts from where the bite left it.
+        angle = (-(Math.PI / 4) + k * (Math.PI / 4 + Math.PI * 2 * 3.5)) * motion;
+        y -= this.cell * 0.44 * k * motion; // unthreading upward
+        scale = 1 + (0.25 * k - 0.07) * motion; // and toward the camera
+      } else {
+        const u = (e.t - B - S) / F;
+        const k = outCubic(u);
+        const sx = e.ox;
+        const sy = e.oy - this.cell * 0.44 * motion;
+        x = sx + (e.tx - sx) * k;
+        y = sy + (e.ty - sy) * k - pulse(u) * this.cell * 1.15 * motion;
+        angle = (Math.PI * 2 * 3.5 + u * Math.PI * 2.4) * motion;
+        scale = (1 + 0.18 * motion) * (1 - k * 0.55);
+        // Tumbling through the air reads as foreshortening; on the board it
+        // would not, because the camera is looking straight down the thread.
+        squash = this.reducedMotion ? 1 : Math.abs(Math.cos(angle * 0.5)) * 0.35 + 0.65;
+      }
+
+      const r = this.cell * 0.3 * scale;
+
+      // The contact shadow shrinks and softens as the screw rises. It has to be
+      // sized off the *base* radius, not the animated one: the screw scales up
+      // as it comes toward the camera, so a shadow tracking that scale would
+      // grow while the object lifts away from the surface casting it.
+      if (e.t < B + S) {
+        const base = this.cell * 0.3;
+        const lift = clamp01((e.t - B) / S);
+        ctx.globalAlpha = 0.28 * (1 - lift) ** 1.4;
+        ctx.fillStyle = '#000';
+        ctx.beginPath();
+        ctx.ellipse(e.ox + 1.5, e.oy + base * 0.5, base * (0.9 - lift * 0.45), base * (0.52 - lift * 0.24), 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
       ctx.save();
       ctx.translate(x, y);
-      ctx.rotate(f.spin);
-      // A spinning screw foreshortens as it turns — cheap, and it sells rotation.
-      ctx.scale(1, Math.abs(Math.cos(f.spin)) * 0.5 + 0.5);
-      const base = f.golden ? PALETTE.brass : SCREW_HEX[f.color];
-      ctx.fillStyle = base;
-      ctx.beginPath();
-      ctx.arc(0, 0, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(0,0,0,0.6)';
-      ctx.lineWidth = Math.max(1.4, r * 0.19);
-      this.drawHead(f.shape, r * 0.55);
+      ctx.rotate(angle);
+      ctx.scale(1, squash);
+      this.paintScrewHead({
+        r,
+        color: e.color,
+        shape: e.shape,
+        revealed: true,
+        golden: e.golden,
+        rusted: e.rusted,
+        loosened: true,
+      });
       ctx.restore();
     }
   }
@@ -769,5 +1083,10 @@ export class Renderer {
   /** §12 juice budget: ≤120 particles on screen on mid-tier hardware. */
   particleCount(): number {
     return this.bursts.length + this.motes.length;
+  }
+
+  /** True while anything is still moving — QA waits on this instead of guessing. */
+  isAnimating(): boolean {
+    return this.exiting.length > 0 || this.falling.length > 0 || this.bursts.length > 0;
   }
 }

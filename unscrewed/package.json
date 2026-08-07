@@ -12,7 +12,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "forge": "tsx src/tools/validateBank.ts",
-    "smoke": "node src/tools/smoke.mjs"
+    "smoke": "node src/tools/smoke.mjs",
+    "qa": "node src/tools/qa.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.20.1",
@@ -20,6 +21,7 @@
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vite": "^6.0.5",
-    "vitest": "^2.1.8"
+    "vitest": "^2.1.8",
+    "wait-on": "^8.0.1"
   }
 }

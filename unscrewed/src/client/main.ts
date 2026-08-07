@@ -38,7 +38,7 @@ import { albumProgress, CRATE_EVERY_N_WINS, openCrate, publishedOdds, shouldBoar
 import { isUnlocked, unlocksAt } from '../game/progression.js';
 import { analytics } from '../game/analytics.js';
 import { loadSave, localDay, persist, tickStreak, type PlayerSave } from '../game/save.js';
-import { Renderer } from './renderer.js';
+import { Renderer, UNSCREW_LEAVES_BOARD_MS, UNSCREW_TOTAL_MS } from './renderer.js';
 import { audio } from './audio.js';
 import { haptics } from './haptics.js';
 import { esc, type Actions, type ScreenId } from './appTypes.js';
@@ -79,7 +79,37 @@ let boardBoostersUsed: string[] = [];
 let savesUsedThisBoard = 0;
 let inputLocked = false;
 
+/**
+ * Every deferred audio-visual beat is owned by the board that scheduled it.
+ * Without this, a cascade started on board 12 keeps firing after the player
+ * has already advanced — playing a clatter for a plate that no longer exists,
+ * or worse, re-rendering the HUD of a dead board over the live one. Starting a
+ * board bumps the epoch and every stale callback silently drops.
+ */
+let boardEpoch = 0;
+const pendingTimers = new Set<number>();
+
+function schedule(fn: () => void, ms: number): void {
+  const epoch = boardEpoch;
+  const id = window.setTimeout(() => {
+    pendingTimers.delete(id);
+    if (epoch !== boardEpoch) return;
+    fn();
+  }, ms);
+  pendingTimers.add(id);
+}
+
+function cancelScheduled(): void {
+  for (const id of pendingTimers) clearTimeout(id);
+  pendingTimers.clear();
+  boardEpoch++;
+}
+
 const rng = new Rng(`${save.playerId}:${save.installedAt}`);
+
+/** id → screw / plate for the current board. Rebuilt in startBoard. */
+let screwById = new Map<number, (typeof sim)['def']['screws'][number]>();
+let plateById = new Map<number, (typeof sim)['def']['plates'][number]>();
 
 // ---------------------------------------------------------------------------
 // Save helpers
@@ -131,45 +161,116 @@ function renderHud(): void {
   $('#w-bolts').textContent = String(save.wallet.bolts);
   $('#screws-plate').classList.toggle('is-low', sim.screwsRemaining() <= 3);
 
-  // Collector bars. Each slot carries the head shape as well as the colour.
-  barsEl.innerHTML = sim
-    .getBars()
-    .map(
-      (b) => `<div class="bar" data-bar="${b.queueIdx}">
-        ${Array.from({ length: BAR_SLOTS }, (_, i) => {
-          const id = b.slots[i];
-          return `<span class="slot ${id !== undefined ? 'is-filled' : ''}" data-slot="${b.queueIdx}:${i}">
-            ${id !== undefined ? screwDot(b.color) : ''}
-          </span>`;
-        }).join('')}
-      </div>`,
-    )
-    .join('');
-
-  // The tray. Temporary holes from save-me / Spare Rack are outlined in brass.
-  const traySize = sim.getTraySize();
-  const base = sim.def.traySize;
-  trayEl.className = `tray${sim.isTrayWarning() ? ' is-warning' : ''}`;
-  trayEl.innerHTML = Array.from({ length: traySize }, (_, i) => {
-    const id = sim.getTray()[i];
-    const s = id !== undefined ? sim.def.screws.find((v) => v.id === id) : undefined;
-    return `<span class="slot ${s ? 'is-filled' : ''} ${i >= base ? 'is-temp' : ''}" data-tray="${i}">
-      ${s ? screwDot(s.color, 12) : ''}
-    </span>`;
-  }).join('');
-
-  // Queued colours — the preview taught on board 3 (§14).
-  queueEl.innerHTML = sim
-    .upcomingBars()
-    .slice(0, 6)
-    .map((c) => `<span class="queue-chip" style="background:${SCREW_HEX[c]}"></span>`)
-    .join('');
-
+  renderBars();
+  renderTray();
+  renderQueue();
   renderBoosterRail();
 }
 
+/**
+ * The bars and the tray are *diffed*, never rebuilt.
+ *
+ * Rewriting innerHTML replaces the elements, and replacing an element cancels
+ * whatever CSS animation was running on it. Since the HUD re-renders on every
+ * sim event, a full rebuild meant the bar pack-away, the bar slide-in and the
+ * slot landing delay were all destroyed a frame or two after they started —
+ * none of them had ever actually played on screen.
+ */
+function renderBars(): void {
+  const bars = sim.getBars();
+  const live = new Map<number, HTMLElement>();
+  for (const el of Array.from(barsEl.children) as HTMLElement[]) {
+    if (el.dataset.leaving === '1') continue;
+    live.set(Number(el.dataset.bar), el);
+  }
+
+  // A packed bar slides off under its own inertia. It is lifted out of flow
+  // first so the bars behind it snap into place immediately — §12 asks for
+  // exactly that pairing: "bar slides off with inertia, next bar snaps in".
+  for (const [idx, el] of live) {
+    if (bars.some((b) => b.queueIdx === idx)) continue;
+    const r = el.getBoundingClientRect();
+    const parent = barsEl.getBoundingClientRect();
+    el.dataset.leaving = '1';
+    el.style.position = 'absolute';
+    el.style.left = `${r.left - parent.left}px`;
+    el.style.top = `${r.top - parent.top}px`;
+    el.style.width = `${r.width}px`;
+    el.classList.add('is-packing');
+    schedule(() => el.remove(), 260);
+    live.delete(idx);
+  }
+
+  for (const b of bars) {
+    let el = live.get(b.queueIdx);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'bar is-opening';
+      el.dataset.bar = String(b.queueIdx);
+      for (let i = 0; i < BAR_SLOTS; i++) {
+        const slot = document.createElement('span');
+        slot.className = 'slot';
+        slot.dataset.slot = `${b.queueIdx}:${i}`;
+        el.appendChild(slot);
+      }
+    }
+    // appendChild on an element already present moves it, which is how the
+    // DOM order is kept in step with the sim's bar order.
+    barsEl.appendChild(el);
+
+    for (let i = 0; i < BAR_SLOTS; i++) {
+      const slot = el.children[i] as HTMLElement;
+      const filled = b.slots[i] !== undefined;
+      if (filled === slot.classList.contains('is-filled')) continue;
+      slot.classList.toggle('is-filled', filled);
+      slot.innerHTML = filled ? screwDot(b.color) : '';
+    }
+  }
+}
+
+function renderTray(): void {
+  const size = sim.getTraySize();
+  const base = sim.def.traySize;
+  trayEl.classList.toggle('is-warning', sim.isTrayWarning());
+
+  while (trayEl.children.length > size) trayEl.lastElementChild!.remove();
+  while (trayEl.children.length < size) {
+    const slot = document.createElement('span');
+    slot.className = 'slot';
+    trayEl.appendChild(slot);
+  }
+
+  for (let i = 0; i < size; i++) {
+    const slot = trayEl.children[i] as HTMLElement;
+    slot.dataset.tray = String(i);
+    slot.classList.toggle('is-temp', i >= base);
+    const id = sim.getTray()[i];
+    const screw = id !== undefined ? screwById.get(id) : undefined;
+    const want = screw ? screw.color : '';
+    if (slot.dataset.color === want) continue;
+    slot.dataset.color = want;
+    slot.classList.toggle('is-filled', screw !== undefined);
+    slot.innerHTML = screw ? screwDot(screw.color, 12) : '';
+  }
+}
+
+function renderQueue(): void {
+  const upcoming = sim.upcomingBars().slice(0, 6);
+  const key = upcoming.join(',');
+  if (queueEl.dataset.key === key) return;
+  queueEl.dataset.key = key;
+  queueEl.innerHTML = upcoming
+    .map((c) => `<span class="queue-chip" style="background:${SCREW_HEX[c]}"></span>`)
+    .join('');
+}
+
+let boosterRailKey = '';
+
 function renderBoosterRail(): void {
   const inPlay = sim.getStatus() === 'playing';
+  const key = `${inPlay}|${armedBooster}|${save.levelIdx}|${Object.values(save.boosters).join(',')}`;
+  if (boosterRailKey === key) return;
+  boosterRailKey = key;
   const ids: BoosterId[] = ['oilCan', 'undoWrench', 'magnet'];
   boosterRail.innerHTML = ids
     .filter((id) => isUnlocked(id === 'oilCan' ? 'oilCan' : id === 'undoWrench' ? 'undoWrench' : 'magnet', save.levelIdx))
@@ -208,16 +309,25 @@ function startBoard(levelIdx: number, resumeFrom?: PlayerSave['boardState']): vo
   rolloverIfNewDay();
 
   const gilded = isUnlocked('goldenBolts', levelIdx) && shouldBoardBeGilded(save.stats.boardsSinceBolt, rng);
+  // Anything the previous board still had in flight belongs to the previous
+  // board. Drop it before the new one exists.
+  cancelScheduled();
+
   const def = getBoard({ levelIdx, gilded });
   sim = new BoardSim(def);
   if (resumeFrom && resumeFrom.boardId === def.id) sim.restore(resumeFrom);
+  screwById = new Map(def.screws.map((s2) => [s2.id, s2]));
+  plateById = new Map(def.plates.map((p) => [p.id, p]));
 
   boardStartedAt = performance.now();
   boardBoostersUsed = [];
   savesUsedThisBoard = 0;
   armedBooster = null;
+  boosterRailKey = '';
   guidanceUntil = 0;
   inputLocked = false;
+  barsEl.replaceChildren();
+  renderer?.setGuidance([]);
 
   // Spare Rack is bought before the board, so it applies at construction time.
   if (save.boosters.spareRack > 0 && planForLevel(levelIdx).band === 'hard' && isUnlocked('spareRack', levelIdx)) {
@@ -279,6 +389,9 @@ function clearHint(target?: string): void {
 // ---------------------------------------------------------------------------
 
 canvas.addEventListener('pointerdown', (ev) => {
+  // A second finger landing mid-tap would otherwise fire a second, unrelated
+  // unscrew. The board is a one-thumb game; it takes one pointer at a time.
+  if (!ev.isPrimary) return;
   audio.unlock();
   if (inputLocked || sim.getStatus() !== 'playing') return;
 
@@ -298,8 +411,8 @@ canvas.addEventListener('pointerdown', (ev) => {
   }
 
   clearHint('screw');
-  const screw = sim.def.screws.find((s) => s.id === id)!;
-  const plate = sim.def.plates.find((p) => p.id === screw.plateId)!;
+  const screw = screwById.get(id)!;
+  const plate = plateById.get(screw.plateId)!;
   const before = sim.getScrewState(id)!.loosened;
 
   const res = sim.tap(id);
@@ -320,7 +433,7 @@ canvas.addEventListener('pointerdown', (ev) => {
   } else {
     // Five ratchet ticks across the spin, per §12.
     for (let i = 0; i < 5; i++) {
-      window.setTimeout(() => {
+      schedule(() => {
         audio.ratchetTick(screw.type === 'golden' ? 'gilded' : plate.material, i, 5);
         haptics.tick();
       }, i * 70);
@@ -328,9 +441,28 @@ canvas.addEventListener('pointerdown', (ev) => {
   }
 
   playEvents(res.events);
+  if (guidanceUntil > performance.now()) renderer.setGuidance(sim.legalMoves());
 });
 
-window.addEventListener('resize', () => renderer?.resize());
+// Coalesce the burst of resize events a mobile browser fires while its chrome
+// animates: one relayout on the next frame, not thirty during the slide.
+let resizePending = false;
+function onViewportChange(): void {
+  if (resizePending) return;
+  resizePending = true;
+  requestAnimationFrame(() => {
+    resizePending = false;
+    renderer?.resize();
+  });
+}
+window.addEventListener('resize', onViewportChange);
+window.addEventListener('orientationchange', onViewportChange);
+window.visualViewport?.addEventListener('resize', onViewportChange);
+
+// Audio can only start inside a user gesture. Tapping a card button rather
+// than the board is a perfectly ordinary first interaction, so the unlock
+// cannot live only on the canvas.
+window.addEventListener('pointerdown', () => audio.unlock(), { once: true, capture: true });
 
 // ---------------------------------------------------------------------------
 // Event playback
@@ -345,7 +477,7 @@ function playEvents(events: readonly SimEvent[]): void {
   renderHud();
 
   let delay = 0;
-  const at = (fn: () => void, ms: number): void => void window.setTimeout(fn, ms);
+  const at = (fn: () => void, ms: number): void => schedule(fn, ms);
 
   for (const e of events) {
     switch (e.kind) {
@@ -354,9 +486,10 @@ function playEvents(events: readonly SimEvent[]): void {
           e.to === 'bar'
             ? slotPoint(`[data-slot="${e.barQueueIdx}:${slotIndexOf(e.barQueueIdx, e.screwId)}"]`)
             : slotPoint(`[data-tray="${sim.getTray().indexOf(e.screwId)}"]`);
-        const golden = sim.def.screws.find((s) => s.id === e.screwId)?.type === 'golden';
-        renderer.playFreed(e.screwId, target, golden);
+        const golden = screwById.get(e.screwId)?.type === 'golden';
+        renderer.playScrewExit(e.screwId, target, golden);
         markLanding(e);
+        // The seat lands when the screw does, not on a hand-tuned constant.
         at(() => {
           if (e.to === 'bar') {
             audio.slotSnick();
@@ -364,15 +497,18 @@ function playEvents(events: readonly SimEvent[]): void {
           } else {
             audio.trayThud(sim.getTray().length / sim.getTraySize());
             haptics.trayThud();
+            trayEl.classList.remove('is-thud');
+            void trayEl.offsetWidth;
+            trayEl.classList.add('is-thud');
             clearHint('tray');
           }
-        }, 430);
+        }, UNSCREW_TOTAL_MS);
         save.stats.lifetimeScrewsFreed++;
         analytics.track({
           name: 'screw_freed',
-          screw_type: sim.def.screws.find((s) => s.id === e.screwId)!.type,
+          screw_type: screwById.get(e.screwId)!.type,
           color: e.color,
-          layer_idx: sim.def.plates.find((p) => p.id === sim.def.screws.find((s) => s.id === e.screwId)!.plateId)!.layer,
+          layer_idx: plateById.get(screwById.get(e.screwId)!.plateId)!.layer,
           tray_depth_after: sim.getTray().length,
           ms_since_board_start: Math.round(performance.now() - boardStartedAt),
         });
@@ -387,8 +523,9 @@ function playEvents(events: readonly SimEvent[]): void {
         at(() => {
           audio.barClank();
           haptics.barPack();
+          renderer.punch(1.4);
           clearHint('bar');
-        }, 440 + delay);
+        }, UNSCREW_TOTAL_MS + delay);
         analytics.track({ name: 'bar_packed', color: e.color, bars_packed_n: 1, tray_drained_n: 0 });
         break;
 
@@ -397,26 +534,30 @@ function playEvents(events: readonly SimEvent[]): void {
         break;
 
       case 'tray_drained':
-        at(() => audio.trayDrain(e.screwIds.length), 560 + delay);
+        at(() => audio.trayDrain(e.screwIds.length), UNSCREW_TOTAL_MS + 120 + delay);
         break;
 
       case 'plate_fell': {
-        const plate = sim.def.plates.find((p) => p.id === e.plateId)!;
-        delay += 90;
+        const plate = plateById.get(e.plateId)!;
+        // Hold it on screen *now*; it may not vanish just because the sim says
+        // its last screw is gone. The screw is still visibly coming out.
+        renderer.holdPlate(e.plateId);
         at(() => {
           renderer.playPlateFall(e.plateId);
           audio.plateClatter(plate.material);
           haptics.plateFall();
-        }, 430 + delay);
+        }, UNSCREW_LEAVES_BOARD_MS + delay);
+        // Stagger applies to the *next* plate in a cascade, not to this one.
+        delay += 90;
         break;
       }
 
       case 'plate_cracked':
-        at(() => audio.glassCrack(), 520 + delay);
+        at(() => audio.glassCrack(), UNSCREW_LEAVES_BOARD_MS + 120 + delay);
         break;
 
       case 'plate_shattered':
-        at(() => audio.glassShatter(), 520 + delay);
+        at(() => audio.glassShatter(), UNSCREW_LEAVES_BOARD_MS + 120 + delay);
         break;
 
       case 'golden_bolt':
@@ -424,7 +565,7 @@ function playEvents(events: readonly SimEvent[]): void {
           audio.goldenBolt();
           haptics.goldenBolt();
           renderer.playBurst(renderer.screwPoint(e.screwId));
-        }, 300);
+        }, UNSCREW_LEAVES_BOARD_MS * 0.6);
         save.wallet.bolts += 1;
         save.stats.boardsSinceBolt = 0;
         analytics.track({ name: 'golden_bolt_earned', source: 'plate', pity_counter: 0 });
@@ -434,7 +575,7 @@ function playEvents(events: readonly SimEvent[]): void {
         at(() => {
           audio.trayWarning();
           haptics.trayWarning();
-        }, 470);
+        }, UNSCREW_TOTAL_MS);
         analytics.track({
           name: 'tray_warning',
           board_id: sim.def.id,
@@ -445,7 +586,7 @@ function playEvents(events: readonly SimEvent[]): void {
 
       case 'overflow':
         inputLocked = true;
-        at(() => offerSaveMe(), 520);
+        at(() => offerSaveMe(), UNSCREW_TOTAL_MS + 150);
         break;
 
       case 'won':
@@ -455,15 +596,16 @@ function playEvents(events: readonly SimEvent[]): void {
         at(() => {
           audio.boardClear();
           haptics.boardClear();
+          renderer.punch(2);
           const r = canvas.getBoundingClientRect();
           renderer.playBurst({ x: r.width / 2, y: r.height / 2 }, '#D9A441', 26);
-        }, 700);
-        at(() => onWin(), 1750);
+        }, UNSCREW_TOTAL_MS + 260);
+        at(() => onWin(), UNSCREW_TOTAL_MS + 1400);
         break;
 
       case 'lost':
         inputLocked = true;
-        at(() => onLose('fail'), 900);
+        at(() => onLose('fail'), UNSCREW_LEAVES_BOARD_MS + 500);
         break;
 
       case 'illegal':
@@ -475,7 +617,7 @@ function playEvents(events: readonly SimEvent[]): void {
   if (sim.getStatus() === 'playing') {
     audio.setIntensity(sim.isTrayWarning() ? 'pressure' : sim.getTray().length > 1 ? 'working' : 'calm');
   }
-  window.setTimeout(renderHud, 480 + delay);
+  schedule(renderHud, UNSCREW_TOTAL_MS + 40 + delay);
 }
 
 function slotIndexOf(queueIdx: number, screwId: number): number {
@@ -483,12 +625,22 @@ function slotIndexOf(queueIdx: number, screwId: number): number {
   return bar ? bar.slots.indexOf(screwId) : 0;
 }
 
+/**
+ * Hold the seat visually empty until the screw lands in it, then punch.
+ * Re-added rather than left in place: the class has to restart the animation
+ * for a slot that is filled twice in one board.
+ */
 function markLanding(e: Extract<SimEvent, { kind: 'screw_freed' }>): void {
   const sel =
     e.to === 'bar'
       ? `[data-slot="${e.barQueueIdx}:${slotIndexOf(e.barQueueIdx, e.screwId)}"]`
       : `[data-tray="${sim.getTray().indexOf(e.screwId)}"]`;
-  document.querySelector(sel)?.classList.add('is-landing');
+  const el = document.querySelector(sel);
+  if (!el) return;
+  el.classList.remove('is-landing');
+  void (el as HTMLElement).offsetWidth; // force reflow so the animation restarts
+  el.classList.add('is-landing');
+  schedule(() => el.classList.remove('is-landing'), UNSCREW_TOTAL_MS + 120);
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +699,7 @@ function takeSaveMe(method: 'rv' | 'brass'): void {
   inputLocked = false;
   // §8: the rescue includes 15 seconds of highlighted legal moves.
   guidanceUntil = performance.now() + 15_000;
+  renderer.setGuidance(sim.legalMoves());
   playEvents(events);
 }
 
@@ -1132,6 +1285,70 @@ window.setInterval(snapshotBoard, 5 * 60_000);
 // Boot
 // ---------------------------------------------------------------------------
 
+/**
+ * A read-only bridge for the QA harness (src/tools/qa.mjs).
+ *
+ * The board lives in a canvas, so nothing about it is inspectable from the
+ * DOM — without this, an automated pass can only check that pixels changed,
+ * not that the right thing happened. Everything here is a getter over state
+ * that already exists; nothing can be driven through it.
+ */
+declare global {
+  interface Window {
+    __unscrewed?: Record<string, unknown>;
+  }
+}
+
+function installDebugBridge(): void {
+  const frames: number[] = [];
+  window.__unscrewed = {
+    frames,
+    get level() {
+      return save.levelIdx;
+    },
+    get status() {
+      return sim.getStatus();
+    },
+    get screwsRemaining() {
+      return sim.screwsRemaining();
+    },
+    get legalMoves() {
+      return sim.legalMoves();
+    },
+    get tray() {
+      return [...sim.getTray()];
+    },
+    get traySize() {
+      return sim.getTraySize();
+    },
+    get bars() {
+      return sim.getBars().map((b) => ({ queueIdx: b.queueIdx, color: b.color, filled: b.slots.length }));
+    },
+    get pendingTimers() {
+      return pendingTimers.size;
+    },
+    get boardEpoch() {
+      return boardEpoch;
+    },
+    get particles() {
+      return renderer?.particleCount() ?? 0;
+    },
+    get animating() {
+      return renderer?.isAnimating() ?? false;
+    },
+    /** Screen-space centre of a screw head, so QA can tap a specific screw. */
+    screwPoint: (id: number) => renderer.screwPoint(id),
+    /** Where a screw would land — lets QA drive the board deliberately into a jam. */
+    routePreview: (id: number) => sim.routePreview(id),
+    frameStats() {
+      const sorted = [...frames].sort((a, b) => a - b);
+      const at = (q: number): number => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] ?? 0;
+      return { n: sorted.length, p50: at(0.5), p95: at(0.95), max: sorted[sorted.length - 1] ?? 0 };
+    },
+    resetFrames: () => void (frames.length = 0),
+  };
+}
+
 function boot(): void {
   analytics.track({ name: 'session_start', source: 'organic' });
   rolloverIfNewDay();
@@ -1149,16 +1366,24 @@ function boot(): void {
     `, { go: () => hideCard() });
   }
 
+  installDebugBridge();
+
   let last = performance.now();
   const loop = (now: number): void => {
     const dt = now - last;
     last = now;
     if (screen === 'bench' && renderer) {
-      // Save-me's 15 seconds of guidance: ring every legal move.
-      renderer.setPulse(
-        now < guidanceUntil ? (sim.legalMoves()[0] ?? null) : renderer ? null : null,
-      );
+      // The guidance window closes on a clock, not on a per-frame recompute:
+      // legalMoves() walks every screw against every plate, and calling it at
+      // 60 Hz to answer a question that only changes on a tap is pure waste.
+      if (guidanceUntil > 0 && now >= guidanceUntil) {
+        guidanceUntil = 0;
+        renderer.setGuidance([]);
+      }
+      const t0 = performance.now();
       renderer.frame(dt);
+      const frames = window.__unscrewed?.frames as number[] | undefined;
+      if (frames && frames.length < 4000) frames.push(performance.now() - t0);
     }
     requestAnimationFrame(loop);
   };
