@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: unscrewed/package-lock.json
+
+      - run: npm ci
+        working-directory: unscrewed
+
+      - name: Typecheck
+        run: npm run typecheck
+        working-directory: unscrewed
+
+      - name: Test
+        run: npm test
+        working-directory: unscrewed
+
+      - name: Build
+        run: npm run build
+        working-directory: unscrewed
+
+      # GDD §6: no board ships without a zero-booster solve. A broken board
+      # exits non-zero; an out-of-band board is reported for a designer pass.
+      - name: Validate the level bank
+        run: npm run forge -- --from 1 --to 80 --trials 200
+        working-directory: unscrewed
