@@ -1,0 +1,25 @@
+{
+  "name": "unscrewed",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Unscrewed! \u2014 a hybrid-casual unscrew / pin-board puzzle about restoring a forgotten workshop.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "forge": "tsx src/tools/validateBank.ts",
+    "smoke": "node src/tools/smoke.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.1",
+    "playwright": "^1.62.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5",
+    "vitest": "^2.1.8"
+  }
+}
