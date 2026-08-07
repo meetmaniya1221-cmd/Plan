@@ -129,6 +129,8 @@ body {
 
 /* Collector bars — three (four from L80) slots of three. */
 .bars {
+  /* Anchors a packed bar while it slides off out of flow. */
+  position: relative;
   display: flex;
   gap: 7px;
   justify-content: center;
@@ -170,17 +172,57 @@ body {
 .slot.is-filled {
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5), 0 0 7px rgba(255, 255, 255, 0.28);
 }
-/* The seat stays empty until the flying screw actually arrives. */
+/*
+ * The seat stays empty until the screw actually arrives, then takes the hit.
+ * Duration is kept in step with UNSCREW_TOTAL_MS in renderer.ts — the screw is
+ * on the board for the bite and the spin, and only the last third of this is
+ * its flight.
+ */
 .slot.is-landing {
-  animation: slot-land 460ms linear;
+  animation: slot-recoil 760ms cubic-bezier(0.2, 0.9, 0.3, 1);
 }
-@keyframes slot-land {
+.slot.is-landing > .dot {
+  animation: dot-land 760ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+@keyframes dot-land {
   0%,
-  86% {
+  92% {
     opacity: 0;
+    transform: scale(0.35);
+  }
+  96% {
+    opacity: 1;
+    /* Overshoot on impact, then settle — §12 asks for landings, not arrivals. */
+    transform: scale(1.32);
   }
   100% {
     opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes slot-recoil {
+  0%,
+  93% {
+    transform: none;
+  }
+  96% {
+    transform: scale(1.16);
+  }
+  100% {
+    transform: none;
+  }
+}
+
+/* The tray takes a duller, heavier knock than a bar slot does. */
+.tray.is-thud {
+  animation: tray-thud 220ms cubic-bezier(0.25, 0.9, 0.3, 1);
+}
+@keyframes tray-thud {
+  40% {
+    transform: translateY(2px) scaleY(0.94);
+  }
+  100% {
+    transform: none;
   }
 }
 
@@ -312,7 +354,9 @@ body {
 .rail {
   flex: 0 0 auto;
   display: flex;
-  height: var(--rail-h);
+  /* min-height, not height: the safe-area padding is added *below* the rail's
+     content, so a fixed height would squeeze the labels off a notched phone. */
+  min-height: var(--rail-h);
   padding-bottom: env(safe-area-inset-bottom);
   background: linear-gradient(180deg, #20303a, #16222a);
   border-top: 1px solid rgba(255, 255, 255, 0.09);

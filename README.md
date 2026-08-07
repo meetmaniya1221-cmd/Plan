@@ -13,8 +13,9 @@ section of the GDD it comes from.
 ```bash
 npm install
 npm run dev        # play it
-npm test           # 189 tests
+npm test           # 212 tests
 npm run forge      # validate the level bank with the solver bot
+npm run qa         # drive the real build in a browser and try to break it
 ```
 
 ---
@@ -79,6 +80,7 @@ src/
 
   client/         presentation only, strictly downstream of the sim
     renderer.ts     canvas board, animation, hit testing
+    ease.ts         the animation curves, in one place
     audio.ts        WebAudio synthesis — every sound in §13, no samples
     haptics.ts      haptics mirroring the SFX 1:1
     main.ts         board lifecycle, HUD, cards
@@ -87,7 +89,39 @@ src/
   tools/
     validateBank.ts the Board Forge validation CLI
     smoke.mjs       browser end-to-end playthrough
+    qa.mjs          the hostile pass — input abuse, interrupts, frame budget
 ```
+
+### The unscrew
+
+The game has one verb, so it gets three beats rather than one (§12):
+
+| beat | | |
+|---|---|---|
+| **bite** | 70 ms | The head counter-turns an eighth and sinks. Resistance before release. |
+| **spin** | 330 ms | 3.5 turns easing out, unthreading upward toward the camera. Five ratchet ticks land here. |
+| **fly** | 320 ms | It lets go, tumbles, and arcs into its slot — which recoils on impact. |
+
+The plate underneath is *held on screen* by the presentation layer until the
+screw is clear, even though the simulation removed it the instant its last screw
+was freed. Then it sags — it is no longer pinned — and only then lets go, on
+§12's authored-then-physics blend: 0.2s of authored motion pushing it clear of
+the stack silhouette, and only after that does gravity take over. Falling
+straight down from frame one is what makes plates clip through the layers they
+are supposed to be revealing.
+
+### Performance
+
+`npm run qa` samples the render loop's own frame timings while playing a
+45-screw board:
+
+```
+frame ms  p50=1.10  p95=1.60  max=3.50
+```
+
+Against a 16.7 ms budget for 60 fps. The board's per-frame work is bounded:
+plate footprints, layer buckets and screw→plate lookups are computed once per
+board, not rebuilt every frame.
 
 ### The one architectural rule
 

@@ -31,3 +31,25 @@ jobs:
       # process is that a designer authors an easier variant.
       - name: Validate the level bank
         run: npm run forge -- --from 1 --to 80 --trials 200
+
+  qa:
+    # The hostile pass: real browser, real taps. Catches what unit tests cannot
+    # see — cancelled animations, timers leaking across boards, a blown frame
+    # budget — so it runs on every push rather than on demand.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build
+
+      - name: Serve and run QA
+        run: |
+          npm run preview -- --port 4173 &
+          npx wait-on http://localhost:4173 --timeout 60000
+          npm run qa

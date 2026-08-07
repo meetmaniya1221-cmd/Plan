@@ -66,6 +66,13 @@ export class BoardSim {
   private plateScrews = new Map<number, Set<number>>();
   /** cell key -> plates covering that cell, sorted by layer descending. */
   private cellPlates = new Map<number, PlateDef[]>();
+  /**
+   * linkGroup -> its screws in chain order. Built once, because the naive form
+   * ("scan every screw looking for a lower order in my group") is O(screws) per
+   * legality check, and legality checks are the solver's innermost loop — the
+   * cost lands as O(screws²) on every node it expands.
+   */
+  private linkChains = new Map<number, ScrewDef[]>();
 
   private bars: BarState[] = [];
   private nextQueueIdx = 0;
@@ -101,6 +108,11 @@ export class BoardSim {
 
     for (const s of def.screws) {
       this.screwById.set(s.id, s);
+      if (s.linkGroup !== undefined) {
+        let chain = this.linkChains.get(s.linkGroup);
+        if (!chain) this.linkChains.set(s.linkGroup, (chain = []));
+        chain.push(s);
+      }
       this.screwState.set(s.id, {
         id: s.id,
         loosened: 0,
@@ -108,6 +120,10 @@ export class BoardSim {
         revealed: s.type !== 'mystery',
       });
       this.plateScrews.get(s.plateId)?.add(s.id);
+    }
+
+    for (const chain of this.linkChains.values()) {
+      chain.sort((a, b) => (a.linkOrder ?? 0) - (b.linkOrder ?? 0));
     }
 
     // Open the starting bars. Nothing is in the tray yet, so no drain can fire.
@@ -217,8 +233,10 @@ export class BoardSim {
   /** Rule for `linked` screws: only the lowest unfreed order in the chain is legal. */
   private linkBlocker(s: ScrewDef): ScrewDef | undefined {
     if (s.type !== 'linked' || s.linkGroup === undefined) return undefined;
-    for (const other of this.def.screws) {
-      if (other.linkGroup !== s.linkGroup || other.id === s.id) continue;
+    const chain = this.linkChains.get(s.linkGroup);
+    if (!chain) return undefined;
+    for (const other of chain) {
+      if (other.id === s.id) continue;
       if ((other.linkOrder ?? 0) < (s.linkOrder ?? 0) && !this.screwState.get(other.id)!.freed) {
         return other;
       }
