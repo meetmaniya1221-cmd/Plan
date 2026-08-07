@@ -14,25 +14,20 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: unscrewed/package-lock.json
 
       - run: npm ci
-        working-directory: unscrewed
 
       - name: Typecheck
         run: npm run typecheck
-        working-directory: unscrewed
 
       - name: Test
         run: npm test
-        working-directory: unscrewed
 
       - name: Build
         run: npm run build
-        working-directory: unscrewed
 
       # GDD §6: no board ships without a zero-booster solve. A broken board
-      # exits non-zero; an out-of-band board is reported for a designer pass.
+      # exits non-zero; an out-of-band board is only reported, since §6's
+      # process is that a designer authors an easier variant.
       - name: Validate the level bank
         run: npm run forge -- --from 1 --to 80 --trials 200
-        working-directory: unscrewed
